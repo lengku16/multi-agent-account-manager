@@ -533,11 +533,12 @@ open class AccountWebActivity : AppCompatActivity() {
 
         /** 兼容模式专用：统一重写为标准 Android Chrome 移动 UA。 */
         private fun buildCompatMobileUserAgent(raw: String): String {
-            val chromeVersion = Regex("""Chrome/(\d+(?:\.\d+)*)""").find(raw)?.groupValues?.get(1)
-                ?: "124.0.0.0"
+            // 版本号虚报 120：muse 等站点按 Chrome 版本做能力降级判定，
+            // 实际内核 99 的版本号可能触发旧浏览器降级路径（桌面布局/警告）。
+            // 与手机 Edge 同款版本号（Edge 安卓版在同一内核上运行正常）。
             val androidVersion = Regex("""Android \d+(?:\.\d+)*""").find(raw)?.value ?: "Android 12"
             return "Mozilla/5.0 (Linux; $androidVersion; Mobile) " +
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVersion Mobile Safari/537.36"
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
         }
 
         private fun parseContentDispositionFilename(header: String?): String? {
@@ -1523,6 +1524,27 @@ open class AccountWebActivity : AppCompatActivity() {
                 if (compatMode) {
                     maamDiag("onPageCommitVisible url=$url allowed=$allowed mainLoadFailed=$mainLoadFailed",
                     )
+                    // 视口诊断探针：页面渲染完成后采集视口/布局实际数值回传日志。
+                    uiHandler.postDelayed({
+                        if (currentSpec === spec && view === mainWebView) {
+                            view.evaluateJavascript(
+                                """
+                                JSON.stringify({
+                                  ua: navigator.userAgent,
+                                  inner: window.innerWidth + "x" + window.innerHeight,
+                                  client: document.documentElement.clientWidth,
+                                  scroll: document.documentElement.scrollWidth + "x" + document.documentElement.scrollHeight,
+                                  dpr: window.devicePixelRatio,
+                                  vvScale: window.visualViewport ? window.visualViewport.scale : null,
+                                  mq420: window.matchMedia("(max-width: 420px)").matches,
+                                  metaVp: (document.querySelector('meta[name=viewport]') || {}).content || "none"
+                                })
+                                """.trimIndent(),
+                            ) { result ->
+                                maamDiag("viewport diag: $result")
+                            }
+                        }
+                    }, 2500L)
                 }
                 if ((boundName != spec.uuid && !compatMode) || !allowed) {
                     reportSessionFailed(
