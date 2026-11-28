@@ -531,6 +531,15 @@ open class AccountWebActivity : AppCompatActivity() {
                 .replace(Regex("""Version/\d+(?:\.\d+)*\s+"""), "")
         }
 
+        /** 兼容模式专用：统一重写为标准 Android Chrome 移动 UA。 */
+        private fun buildCompatMobileUserAgent(raw: String): String {
+            val chromeVersion = Regex("""Chrome/(\d+(?:\.\d+)*)""").find(raw)?.groupValues?.get(1)
+                ?: "124.0.0.0"
+            val androidVersion = Regex("""Android \d+(?:\.\d+)*""").find(raw)?.value ?: "Android 12"
+            return "Mozilla/5.0 (Linux; $androidVersion; Mobile) " +
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVersion Mobile Safari/537.36"
+        }
+
         private fun parseContentDispositionFilename(header: String?): String? {
             if (header.isNullOrBlank()) return null
             val extMatch = Regex("""filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)""").find(header)
@@ -2091,7 +2100,16 @@ open class AccountWebActivity : AppCompatActivity() {
                 allowContentAccess = false
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                val cleanUa = sanitizeAndroidUserAgent(userAgentString)
+                val cleanUa = if (compatMode) {
+                    // 厂商内核（华为等）的 UA 可能让目标站点判定为桌面设备，
+                    // 导致按桌面版渲染（窄屏下内容横向溢出）。统一重写为标准
+                    // Android Chrome 移动 UA（版本号取实际内核能力），与用户
+                    // 手机浏览器同构，站点侧必返回移动版页面。
+                    buildCompatMobileUserAgent(userAgentString)
+                } else {
+                    sanitizeAndroidUserAgent(userAgentString)
+                }
+                maamDiag("session UA: raw=${userAgentString.take(160)} rewritten=${cleanUa.take(160)}")
                 if (cleanUa != userAgentString) {
                     userAgentString = cleanUa
                 }
