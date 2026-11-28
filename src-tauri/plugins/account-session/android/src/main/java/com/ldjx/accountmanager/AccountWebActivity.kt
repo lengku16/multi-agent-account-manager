@@ -95,6 +95,7 @@ open class AccountWebActivity : AppCompatActivity() {
     private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
     private val uiHandler = Handler(Looper.getMainLooper())
     private var identityProbeRunnable: Runnable? = null
+    private var viewportProbeRunnable: Runnable? = null
     private var probeAwaitingConfirm: Boolean = false
     private val downloadExecutor = Executors.newSingleThreadExecutor()
     private val activeSessionGeneration = AtomicLong(1L)
@@ -165,6 +166,25 @@ open class AccountWebActivity : AppCompatActivity() {
         // 兼容模式：进程级数据目录后缀状态（每进程仅可设置一次 setDataDirectorySuffix）。
         private var compatDataDirInitialized: Boolean = false
         private var compatDataDirUuid: String? = null
+
+        /** 兼容模式视口巡逻诊断脚本：检测内容溢出并采集现场数值。 */
+        private val VIEWPORT_DIAG_JS = """
+            JSON.stringify((function() {
+                var de = document.documentElement;
+                var overflow = de.scrollWidth > window.innerWidth + 2;
+                return {
+                    overflow: overflow,
+                    url: location.href.slice(0, 150),
+                    inner: window.innerWidth + "x" + window.innerHeight,
+                    client: de.clientWidth,
+                    scroll: de.scrollWidth + "x" + de.scrollHeight,
+                    dpr: window.devicePixelRatio,
+                    vvScale: window.visualViewport ? window.visualViewport.scale : null,
+                    mq420: window.matchMedia("(max-width: 420px)").matches,
+                    metaVp: (document.querySelector('meta[name=viewport]') || {}).content || "none"
+                };
+            })())
+        """.trimIndent()
 
         private const val QUOTA_HOOK_INIT_SCRIPT = """
             (() => {
@@ -1085,6 +1105,7 @@ open class AccountWebActivity : AppCompatActivity() {
 
     override fun onPause() {
         stopIdentityProbeLoop()
+        stopViewportProbeLoop()
         mainWebView?.onPause()
         popupWebView?.onPause()
         super.onPause()
@@ -1913,7 +1934,37 @@ open class AccountWebActivity : AppCompatActivity() {
         wv.isFocusable = true
         wv.isFocusableInTouchMode = true
         mainInputEnabled = true
-        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) startIdentityProbeLoop(spec)
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            startIdentityProbeLoop(spec)
+            if (compatMode) startViewportProbeLoop()
+        }
+    }
+
+    /** 兼容模式视口巡逻：持续检测 SPA 内部导航后的内容溢出，抓现场数据。 */
+    private fun startViewportProbeLoop() {
+        stopViewportProbeLoop()
+        val task = object : Runnable {
+            override fun run() {
+                val view = mainWebView ?: return
+                view.evaluateJavascript(VIEWPORT_DIAG_JS) { result ->
+                    val raw = result?.trim()?.trim('"') ?: return@evaluateJavascript
+                    val unescaped = raw
+                        .replace("\\\"", "\"")
+                        .replace("\\\\", "\\")
+                    if (unescaped.contains("\"overflow\":true")) {
+                        maamDiag("viewport OVERFLOW: $unescaped")
+                    }
+                }
+                uiHandler.postDelayed(this, 5000L)
+            }
+        }
+        viewportProbeRunnable = task
+        uiHandler.post(task)
+    }
+
+    private fun stopViewportProbeLoop() {
+        viewportProbeRunnable?.let { uiHandler.removeCallbacks(it) }
+        viewportProbeRunnable = null
     }
 
     private fun stopIdentityProbeLoop() {
@@ -2075,6 +2126,7 @@ open class AccountWebActivity : AppCompatActivity() {
         currentSpec = null
         committedAuthority = null
         stopIdentityProbeLoop()
+        stopViewportProbeLoop()
         cancelPendingFileChooser()
         capturedIdentityHint = null
         mainInputEnabled = false
