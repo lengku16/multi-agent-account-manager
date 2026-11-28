@@ -136,7 +136,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     private val compatCookiesLock = Any()
     private val compatPendingCookies = HashMap<String, Pair<String, List<String>>>()
 
-    private val fallbackActivityClassName = "com.ldjx.accountmanager.AccountWebActivityFallback"
+    private val fallbackActivityClassName = "com.ldjx.accountmanager.AccountWebActivityCompat"
 
     @Command
     fun subscribeEvents(invoke: Invoke) {

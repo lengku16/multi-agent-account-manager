@@ -16,11 +16,10 @@
             android:launchMode="singleTop"
             android:theme="@style/Theme.AppCompat.Light.NoActionBar" />
         <!-- 厂商 WebView 兼容（MULTI_PROFILE 不可用时的进程数据目录隔离入口）：
-             与上方 activity 共用实现类，但运行在独立进程 :session 中，
-             由 AccountSessionPlugin 在系统 WebView 不支持 MULTI_PROFILE 时启动。 -->
-        <activity-alias
-            android:name="com.ldjx.accountmanager.AccountWebActivityFallback"
-            android:targetActivity="com.ldjx.accountmanager.AccountWebActivity"
+             独立真实 Activity 类（alias 的 android:process 在 manifest 合并中不可靠），
+             运行在独立进程 :session，由 AccountSessionPlugin 启动。 -->
+        <activity
+            android:name="com.ldjx.accountmanager.AccountWebActivityCompat"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|uiMode"
             android:windowSoftInputMode="adjustResize"
             android:exported="false"

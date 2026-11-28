@@ -1,6 +1,7 @@
 package com.ldjx.accountmanager
 
 import android.annotation.SuppressLint
+import android.app.Application
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
@@ -70,7 +71,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
-class AccountWebActivity : AppCompatActivity() {
+open class AccountWebActivity : AppCompatActivity() {
 
     private lateinit var headerTitleView: TextView
     private lateinit var mainWebContainer: FrameLayout
@@ -969,6 +970,17 @@ class AccountWebActivity : AppCompatActivity() {
             )
             // 该进程内首个 WebView 创建之前必须设置数据目录后缀（每进程仅允许设置一次）。
             if (!compatDataDirInitialized) {
+                if (!isSessionProcess()) {
+                    // 进程声明未生效（落在主进程）时不可设置后缀，直接上报失败。
+                    compatReporter?.sessionFailed(
+                        parsedSpec.switchSeq,
+                        parsedSpec.viewInstanceId,
+                        "会话进程启动异常（数据目录隔离未生效），请重试",
+                    )
+                    closingFromManager = true
+                    finish()
+                    return
+                }
                 runCatching {
                     WebView.setDataDirectorySuffix(AccountSessionCompat.dataDirSuffix(parsedSpec.uuid))
                 }.onSuccess {
@@ -1064,7 +1076,10 @@ class AccountWebActivity : AppCompatActivity() {
                 compatReporter?.activityClosed(spec.switchSeq, spec.viewInstanceId)
             }
             // 会话进程随销毁终止：保证下一个账号冷启动时设置全新的数据目录后缀。
-            uiHandler.postDelayed({ Process.killProcess(Process.myPid()) }, 150L)
+            // 仅在确认真的运行于 :session 进程时才终止，防止进程声明未生效时误杀主进程。
+            if (isSessionProcess()) {
+                uiHandler.postDelayed({ Process.killProcess(Process.myPid()) }, 150L)
+            }
         } else {
             AccountSessionCoordinator.detachActivity(this)
             if (!closingFromManager && isFinishing && spec != null) {
@@ -1598,6 +1613,16 @@ class AccountWebActivity : AppCompatActivity() {
             return cur.switchSeq == spec.switchSeq && cur.viewInstanceId == spec.viewInstanceId
         }
         return AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)
+    }
+
+    /** 当前进程是否真的是兼容模式声明的 :session 会话进程。 */
+    private fun isSessionProcess(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            return false
+        }
+        return runCatching { Application.getProcessName() }
+            .getOrNull()
+            ?.endsWith(":session") == true
     }
 
     private fun reportSessionFailed(switchSeq: Long, viewInstanceId: Long, reason: String) {
