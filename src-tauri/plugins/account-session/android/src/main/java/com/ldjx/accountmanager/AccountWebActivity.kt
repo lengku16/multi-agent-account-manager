@@ -108,6 +108,7 @@ open class AccountWebActivity : AppCompatActivity() {
     private var compatReporter: SessionEventReporter? = null
     private var compatPendingCookiesPayload: String? = null
     private lateinit var compatCommandRouter: SessionCommandRouter
+    private var compatActivityMessenger: Messenger? = null
 
     /** onCreate 提前退出时 UI 骨架未搭建，onDestroy 需跳过 lateinit 字段访问。 */
     private var nativeHierarchyBuilt: Boolean = false
@@ -972,6 +973,13 @@ open class AccountWebActivity : AppCompatActivity() {
                     revealCommittedSession(switchSeq, viewInstanceId, title)
                 },
                 onClose = { closeAndFinishFromManager() },
+            )
+            // 立刻向主进程注册本会话进程的回程 Messenger（reveal/close 下行命令依赖它）。
+            compatActivityMessenger = Messenger(compatCommandRouter)
+            compatReporter.sessionAttached(
+                compatActivityMessenger,
+                parsedSpec.switchSeq,
+                parsedSpec.viewInstanceId,
             )
             // 该进程内首个 WebView 创建之前必须设置数据目录后缀（每进程仅允许设置一次）。
             if (!compatDataDirInitialized) {

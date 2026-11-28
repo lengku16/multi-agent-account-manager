@@ -129,11 +129,21 @@ internal class SessionEventReporter(private val host: Messenger?) {
     }
 
     fun sessionAttached(activityMessenger: Messenger, switchSeq: Long, viewInstanceId: Long) {
-        send(AccountSessionCompat.MSG_SESSION_ATTACHED) {
-            it.putParcelable(AccountSessionCompat.EXTRA_HOST_MESSENGER, activityMessenger)
-            it.putLong("switchSeq", switchSeq)
-            it.putLong("viewInstanceId", viewInstanceId)
+        val messenger = host
+        if (messenger == null) {
+            maamDiag("sessionAttached skipped: host messenger is null")
+            return
         }
+        val msg = Message.obtain(null, AccountSessionCompat.MSG_SESSION_ATTACHED)
+        msg.replyTo = activityMessenger
+        msg.data.putLong("switchSeq", switchSeq)
+        msg.data.putLong("viewInstanceId", viewInstanceId)
+        runCatching { messenger.send(msg) }
+            .onSuccess { maamDiag("sessionAttached sent (replyTo registered)") }
+            .onFailure {
+                maamDiag("sessionAttached failed: ${it.message}")
+                msg.recycle()
+            }
     }
 
     fun sessionFailed(switchSeq: Long, viewInstanceId: Long, reason: String) {

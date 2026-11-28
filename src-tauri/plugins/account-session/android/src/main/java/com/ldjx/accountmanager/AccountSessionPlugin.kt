@@ -132,6 +132,10 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     @Volatile
     private var compatSessionMessenger: Messenger? = null
 
+    /** 厂商 WebView 兼容模式：reveal 命令早于 ATTACHED 到达时的补发缓存。 */
+    @Volatile
+    private var pendingCompatReveal: Triple<Long, Long, String>? = null
+
     /** 厂商 WebView 兼容模式：暂待随会话启动写入的导入 Cookie（uuid → url + Cookie 头列表）。 */
     private val compatCookiesLock = Any()
     private val compatPendingCookies = HashMap<String, Pair<String, List<String>>>()
@@ -248,7 +252,19 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         AccountSessionCoordinator.beginSession(spec)
 
         val hostMessenger = Messenger(
-            SessionHostHandler { messenger -> compatSessionMessenger = messenger },
+            SessionHostHandler { messenger ->
+                compatSessionMessenger = messenger
+                // 兜底：若 reveal 先于 ATTACHED 到达（发送失败被缓存），此处补发。
+                pendingCompatReveal?.let { (seq, viewInstanceId, title) ->
+                    val sent = sendCompatCommand(AccountSessionCompat.MSG_CMD_REVEAL) {
+                        it.putLong("switchSeq", seq)
+                        it.putLong("viewInstanceId", viewInstanceId)
+                        it.putString("title", title)
+                    }
+                    maamDiag("pending reveal flushed sent=$sent")
+                }
+                pendingCompatReveal = null
+            },
         )
         val intent = Intent().apply {
             setClassName(activity, fallbackActivityClassName)
@@ -305,6 +321,10 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         it.putLong("switchSeq", args.switchSeq)
                         it.putLong("viewInstanceId", active.viewInstanceId)
                         it.putString("title", args.title)
+                    }
+                    if (!sent) {
+                        // 会话进程 Messenger 尚未注册（ATTACHED 未达），缓存待补发。
+                        pendingCompatReveal = Triple(args.switchSeq, active.viewInstanceId, args.title)
                     }
                     maamDiag("updateAccountTitle reveal sent=$sent")
                 }
