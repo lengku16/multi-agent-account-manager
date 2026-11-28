@@ -17,6 +17,8 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.os.Messenger
+import android.os.Process
 import android.provider.MediaStore
 import android.text.TextUtils
 import android.util.Base64
@@ -24,6 +26,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.DownloadListener
 import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
@@ -98,6 +101,12 @@ class AccountWebActivity : AppCompatActivity() {
     private val pendingBlobTokens = HashMap<String, BlobInitMeta>()
     private val activeBlobSessions = HashMap<String, BlobTransferSession>()
     private val blobBridge = AndroidBlobDownloadBridge()
+
+    // ===== 厂商 WebView 兼容模式（进程数据目录隔离，见 AccountSessionCompat）=====
+    private var compatMode: Boolean = false
+    private var compatReporter: SessionEventReporter? = null
+    private var compatPendingCookiesPayload: String? = null
+    private lateinit var compatCommandRouter: SessionCommandRouter
     private var downloadBannerHideRunnable: Runnable? = null
     private var lastDownloadedUri: Uri? = null
     private var lastDownloadedMime: String = "*/*"
@@ -148,6 +157,10 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     companion object {
+        // 兼容模式：进程级数据目录后缀状态（每进程仅可设置一次 setDataDirectorySuffix）。
+        private var compatDataDirInitialized: Boolean = false
+        private var compatDataDirUuid: String? = null
+
         private const val QUOTA_HOOK_INIT_SCRIPT = """
             (() => {
               try {
@@ -935,7 +948,58 @@ class AccountWebActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        AccountSessionCoordinator.attachActivity(this)
+        compatMode = intent?.getBooleanExtra(AccountSessionCompat.EXTRA_FALLBACK_MODE, false) ?: false
+        var compatSpec: AndroidAccountSessionSpec? = null
+        if (compatMode) {
+            val parsedSpec = AccountSessionCompat.readSpec(intent ?: Intent())
+            if (parsedSpec == null) {
+                closingFromManager = true
+                finish()
+                return
+            }
+            compatSpec = parsedSpec
+            @Suppress("DEPRECATION")
+            val hostMessenger = intent?.getParcelableExtra(AccountSessionCompat.EXTRA_HOST_MESSENGER) as? Messenger
+            compatReporter = SessionEventReporter(hostMessenger)
+            compatCommandRouter = SessionCommandRouter(
+                onReveal = { switchSeq, viewInstanceId, title ->
+                    revealCommittedSession(switchSeq, viewInstanceId, title)
+                },
+                onClose = { closeAndFinishFromManager() },
+            )
+            // 该进程内首个 WebView 创建之前必须设置数据目录后缀（每进程仅允许设置一次）。
+            if (!compatDataDirInitialized) {
+                runCatching {
+                    WebView.setDataDirectorySuffix(AccountSessionCompat.dataDirSuffix(parsedSpec.uuid))
+                }.onSuccess {
+                    compatDataDirInitialized = true
+                    compatDataDirUuid = parsedSpec.uuid
+                }.onFailure {
+                    compatReporter?.sessionFailed(
+                        parsedSpec.switchSeq,
+                        parsedSpec.viewInstanceId,
+                        "初始化会话数据目录失败，请重试",
+                    )
+                    closingFromManager = true
+                    finish()
+                    return
+                }
+            } else if (compatDataDirUuid != parsedSpec.uuid) {
+                // 进程被复用且后缀与目标账号不符：无法重设，上报失败由用户重开（进程将随销毁终止）。
+                compatReporter?.sessionFailed(
+                    parsedSpec.switchSeq,
+                    parsedSpec.viewInstanceId,
+                    "会话进程数据目录冲突，请关闭页面后重试",
+                )
+                closingFromManager = true
+                finish()
+                return
+            }
+            compatPendingCookiesPayload =
+                intent?.getStringExtra(AccountSessionCompat.EXTRA_PENDING_COOKIES)
+        } else {
+            AccountSessionCoordinator.attachActivity(this)
+        }
         buildNativeHierarchy()
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = true
@@ -955,7 +1019,9 @@ class AccountWebActivity : AppCompatActivity() {
             },
         )
 
-        val resolvedSpec = if (savedInstanceState != null) {
+        val resolvedSpec = if (compatMode) {
+            compatSpec
+        } else if (savedInstanceState != null) {
             AccountSessionCoordinator.recoverSpecOnActivityRecreate()
         } else {
             AccountSessionCoordinator.currentActiveSpec()
@@ -993,9 +1059,17 @@ class AccountWebActivity : AppCompatActivity() {
         cancelDownloadBannerTimer()
         releaseSessionViews()
         downloadExecutor.shutdownNow()
-        AccountSessionCoordinator.detachActivity(this)
-        if (!closingFromManager && isFinishing && spec != null) {
-            AccountSessionCoordinator.emitActivityClosed(spec.switchSeq, spec.viewInstanceId)
+        if (compatMode) {
+            if (!closingFromManager && isFinishing && spec != null) {
+                compatReporter?.activityClosed(spec.switchSeq, spec.viewInstanceId)
+            }
+            // 会话进程随销毁终止：保证下一个账号冷启动时设置全新的数据目录后缀。
+            uiHandler.postDelayed({ Process.killProcess(Process.myPid()) }, 150L)
+        } else {
+            AccountSessionCoordinator.detachActivity(this)
+            if (!closingFromManager && isFinishing && spec != null) {
+                AccountSessionCoordinator.emitActivityClosed(spec.switchSeq, spec.viewInstanceId)
+            }
         }
         super.onDestroy()
     }
@@ -1284,7 +1358,7 @@ class AccountWebActivity : AppCompatActivity() {
         headerTitleView.text = "正在核验会话…"
         loadingView.visibility = View.VISIBLE
 
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+        if (!compatMode && !WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             AccountSessionCoordinator.emitSessionFailed(
                 spec.switchSeq,
                 spec.viewInstanceId,
@@ -1295,9 +1369,16 @@ class AccountWebActivity : AppCompatActivity() {
             return
         }
 
+        if (compatMode) {
+            // 随会话启动写入的导入 Cookie：必须在首个 WebView 创建前落到本进程的 CookieManager。
+            applyPendingCookies()
+        }
+
         val cached = RecentAccountPages.take(this, spec)
         val wv = cached ?: WebView(MutableContextWrapper(applicationContext))
-        try {
+        if (compatMode) {
+            // 兼容模式：进程数据目录即隔离边界，无需 Profile 绑定与归属核对。
+        } else try {
             if (cached == null) WebViewCompat.setProfile(wv, spec.uuid)
             val actualProfile = WebViewCompat.getProfile(wv).name
             if (actualProfile != spec.uuid) {
@@ -1346,6 +1427,17 @@ class AccountWebActivity : AppCompatActivity() {
                 spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
                     view.evaluateJavascript(tzScript, null)
                 }
+                if (compatMode) {
+                    // document-start 注入不可用时的降级：页面启动时补注配额钩子（脚本幂等）。
+                    val host = url?.let {
+                        runCatching { Uri.parse(it).host?.lowercase() }.getOrNull()
+                    }
+                    if (host == "muse.ai" || host?.endsWith(".muse.ai") == true ||
+                        host == "app.hark.com" || host?.endsWith(".hark.com") == true
+                    ) {
+                        view.evaluateJavascript(QUOTA_HOOK_INIT_SCRIPT, null)
+                    }
+                }
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -1386,10 +1478,10 @@ class AccountWebActivity : AppCompatActivity() {
                     ""
                 }
                 val uri = Uri.parse(url)
-                if (boundName != spec.uuid ||
+                if ((boundName != spec.uuid && !compatMode) ||
                     !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
                 ) {
-                    AccountSessionCoordinator.emitSessionFailed(
+                    reportSessionFailed(
                         spec.switchSeq,
                         spec.viewInstanceId,
                         "顶层页面来源或资料归属核验未通过，已回退管理页",
@@ -1399,7 +1491,7 @@ class AccountWebActivity : AppCompatActivity() {
                 }
 
                 committedAuthority = if (mainLoadFailed) null else uri.encodedAuthority
-                AccountSessionCoordinator.emitPageCommitVisible(spec, url)
+                reportPageCommitVisible(spec, url)
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
@@ -1416,7 +1508,7 @@ class AccountWebActivity : AppCompatActivity() {
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 if (view === mainWebView && currentSpec === spec) {
-                    AccountSessionCoordinator.emitSessionFailed(spec.switchSeq, spec.viewInstanceId, "账号页面已被系统回收，请重新打开")
+                    reportSessionFailed(spec.switchSeq, spec.viewInstanceId, "账号页面已被系统回收，请重新打开")
                     closeAndFinishFromManager()
                 }
                 return true
@@ -1491,13 +1583,111 @@ class AccountWebActivity : AppCompatActivity() {
             }
             wv.onResume()
             committedAuthority = Uri.parse(restoredUrl).encodedAuthority
-            AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
+            reportPageCommitVisible(spec, restoredUrl)
         }
     }
 
     private fun ownsMainView(view: WebView, spec: AndroidAccountSessionSpec) =
-        view === mainWebView && currentSpec === spec &&
-            AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)
+        view === mainWebView && currentSpec === spec && sessionIsCurrent(spec)
+
+    // ===== 厂商 WebView 兼容模式：事件上报与会话状态判断 =====
+
+    private fun sessionIsCurrent(spec: AndroidAccountSessionSpec): Boolean {
+        if (compatMode) {
+            val cur = currentSpec ?: return false
+            return cur.switchSeq == spec.switchSeq && cur.viewInstanceId == spec.viewInstanceId
+        }
+        return AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)
+    }
+
+    private fun reportSessionFailed(switchSeq: Long, viewInstanceId: Long, reason: String) {
+        if (compatMode) {
+            compatReporter?.sessionFailed(switchSeq, viewInstanceId, reason)
+        } else {
+            AccountSessionCoordinator.emitSessionFailed(switchSeq, viewInstanceId, reason)
+        }
+    }
+
+    private fun reportPageCommitVisible(spec: AndroidAccountSessionSpec, url: String) {
+        if (compatMode) {
+            compatReporter?.pageCommitVisible(spec, url)
+        } else {
+            AccountSessionCoordinator.emitPageCommitVisible(spec, url)
+        }
+    }
+
+    private fun reportExternalAuthUnavailable(switchSeq: Long, viewInstanceId: Long, reason: String) {
+        if (compatMode) {
+            compatReporter?.externalAuthUnavailable(switchSeq, viewInstanceId, reason)
+        } else {
+            AccountSessionCoordinator.emitExternalAuthUnavailable(switchSeq, viewInstanceId, reason)
+        }
+    }
+
+    private fun reportIdentityDetected(
+        spec: AndroidAccountSessionSpec,
+        identity: String,
+        avatarUrl: String?,
+        quotaText: String?,
+        quotaPercent: Int?,
+        quotaDetailJson: String?,
+    ) {
+        if (compatMode) {
+            compatReporter?.identityDetected(spec, identity, avatarUrl, quotaText, quotaPercent, quotaDetailJson)
+        } else {
+            AccountSessionCoordinator.emitIdentityDetected(spec, identity, avatarUrl, quotaText, quotaPercent, quotaDetailJson)
+        }
+    }
+
+    private fun reportSessionLoggedOut(spec: AndroidAccountSessionSpec) {
+        if (compatMode) {
+            compatReporter?.sessionLoggedOut(spec)
+        } else {
+            AccountSessionCoordinator.emitSessionLoggedOut(spec)
+        }
+    }
+
+    private fun reportActivityClosed(switchSeq: Long, viewInstanceId: Long) {
+        if (compatMode) {
+            compatReporter?.activityClosed(switchSeq, viewInstanceId)
+        } else {
+            AccountSessionCoordinator.emitActivityClosed(switchSeq, viewInstanceId)
+        }
+    }
+
+    /** 把随 Intent 传入的导入 Cookie 写入本进程 CookieManager（仅兼容模式调用）。 */
+    private fun applyPendingCookies() {
+        val payload = compatPendingCookiesPayload ?: return
+        compatPendingCookiesPayload = null
+        runCatching {
+            val obj = JSONObject(payload)
+            val url = obj.optString("url")
+            val headers = obj.optJSONArray("headers") ?: return
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            for (i in 0 until headers.length()) {
+                val header = headers.optString(i)
+                if (!header.isNullOrBlank()) {
+                    cm.setCookie(resolveCompatCookieTargetUrl(header, url), header)
+                }
+            }
+            cm.flush()
+        }
+    }
+
+    private fun resolveCompatCookieTargetUrl(header: String, fallbackUrl: String): String {
+        val parts = header.split(';')
+        for (i in 1 until parts.size) {
+            val kv = parts[i].trim()
+            if (kv.startsWith("domain=", ignoreCase = true)) {
+                val rawDomain = kv.substring(7).trim().trim('.', ' ', '"')
+                if (rawDomain.isNotEmpty() && !rawDomain.contains('/') && !rawDomain.contains(' ')) {
+                    return "https://$rawDomain/"
+                }
+            }
+        }
+        return fallbackUrl
+    }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     private fun createBoundAuthPopup(
@@ -1505,15 +1695,17 @@ class AccountWebActivity : AppCompatActivity() {
         resultMsg: Message,
     ): Boolean {
         val popup = WebView(this)
-        try {
-            WebViewCompat.setProfile(popup, spec.uuid)
-            if (WebViewCompat.getProfile(popup).name != spec.uuid) {
+        if (!compatMode) {
+            try {
+                WebViewCompat.setProfile(popup, spec.uuid)
+                if (WebViewCompat.getProfile(popup).name != spec.uuid) {
+                    popup.destroy()
+                    return false
+                }
+            } catch (ignored: Throwable) {
                 popup.destroy()
                 return false
             }
-        } catch (ignored: Throwable) {
-            popup.destroy()
-            return false
         }
 
         popupInputEnabled = false
@@ -1542,7 +1734,7 @@ class AccountWebActivity : AppCompatActivity() {
                 if (!request.isForMainFrame) {
                     return false
                 }
-                if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
+                if (view !== popupWebView || !sessionIsCurrent(spec)) {
                     return true
                 }
                 val isRedirect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) request.isRedirect else false
@@ -1550,22 +1742,32 @@ class AccountWebActivity : AppCompatActivity() {
             }
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
+                if (view !== popupWebView || !sessionIsCurrent(spec)) {
                     return
                 }
                 spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
                     view.evaluateJavascript(tzScript, null)
                 }
+                if (compatMode) {
+                    val host = url?.let {
+                        runCatching { Uri.parse(it).host?.lowercase() }.getOrNull()
+                    }
+                    if (host == "muse.ai" || host?.endsWith(".muse.ai") == true ||
+                        host == "app.hark.com" || host?.endsWith(".hark.com") == true
+                    ) {
+                        view.evaluateJavascript(QUOTA_HOOK_INIT_SCRIPT, null)
+                    }
+                }
             }
 
             override fun onPageCommitVisible(view: WebView, url: String) {
-                if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
+                if (view !== popupWebView || !sessionIsCurrent(spec)) {
                     return
                 }
                 if (url == "about:blank") {
                     return
                 }
-                val boundName = try {
+                val boundName = if (compatMode) spec.uuid else try {
                     WebViewCompat.getProfile(view).name
                 } catch (ignored: Throwable) {
                     ""
@@ -1669,14 +1871,14 @@ class AccountWebActivity : AppCompatActivity() {
         var loggedOutReported = false
         val task = object : Runnable {
             override fun run() {
-                if (!AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
+                if (!sessionIsCurrent(spec)) {
                     stopIdentityProbeLoop()
                     return
                 }
                 val popup = popupWebView
                 popup?.evaluateJavascript(probeScript) { raw ->
                     if (identityProbeRunnable !== this || popup !== popupWebView ||
-                        !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateJavascript
+                        !sessionIsCurrent(spec)) return@evaluateJavascript
                     parseProbeOutput(raw)?.let { parsed ->
                         if (parsed.typed.isNotEmpty()) {
                             capturedIdentityHint = parsed.typed
@@ -1685,7 +1887,7 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 mainWebView?.evaluateJavascript(probeScript) { raw ->
                     if (identityProbeRunnable !== this ||
-                        !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateJavascript
+                        !sessionIsCurrent(spec)) return@evaluateJavascript
                     val parsed = parseProbeOutput(raw)
                     if (parsed != null) {
                         if (parsed.typed.isNotEmpty()) {
@@ -1696,7 +1898,7 @@ class AccountWebActivity : AppCompatActivity() {
                             probeAwaitingConfirm = false
                             loggedOutReported = false
                             val resolved = parsed.email.ifEmpty { capturedIdentityHint.orEmpty() }
-                            AccountSessionCoordinator.emitIdentityDetected(
+                            reportIdentityDetected(
                                 spec,
                                 resolved,
                                 parsed.avatar.ifEmpty { null },
@@ -1713,7 +1915,7 @@ class AccountWebActivity : AppCompatActivity() {
                             } else if (consecutiveLoggedOut >= 2 && !loggedOutReported) {
                                 probeAwaitingConfirm = false
                                 loggedOutReported = true
-                                AccountSessionCoordinator.emitSessionLoggedOut(spec)
+                                reportSessionLoggedOut(spec)
                             } else {
                                 probeAwaitingConfirm = false
                             }
@@ -1764,7 +1966,7 @@ class AccountWebActivity : AppCompatActivity() {
         closingFromManager = true
         releaseSessionViews(keepPage = true)
         if (spec != null) {
-            AccountSessionCoordinator.emitActivityClosed(spec.switchSeq, spec.viewInstanceId)
+            reportActivityClosed(spec.switchSeq, spec.viewInstanceId)
         }
         finish()
     }
@@ -1825,7 +2027,11 @@ class AccountWebActivity : AppCompatActivity() {
         isPopup: Boolean,
     ) {
         runCatching {
-            val cm = WebViewCompat.getProfile(wv).cookieManager
+            val cm = if (compatMode) {
+                CookieManager.getInstance()
+            } else {
+                WebViewCompat.getProfile(wv).cookieManager
+            }
             cm.setAcceptCookie(true)
             cm.setAcceptThirdPartyCookies(wv, true)
         }
@@ -1845,7 +2051,7 @@ class AccountWebActivity : AppCompatActivity() {
                     userAgentString = cleanUa
                 }
             }
-            if (!isPopup && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            if (!compatMode && !isPopup && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 runCatching {
                     WebViewCompat.addDocumentStartJavaScript(
                         wv,
@@ -1860,7 +2066,7 @@ class AccountWebActivity : AppCompatActivity() {
                 }
             }
             spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
-                if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                if (!compatMode && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                     runCatching {
                         WebViewCompat.addDocumentStartJavaScript(
                             wv,
@@ -1910,7 +2116,7 @@ class AccountWebActivity : AppCompatActivity() {
         }
         if (AccountSessionCoordinator.isGoogleOAuthHost(uri) && !spec.allowedHosts.any { it == "*" }) {
             if (isPopup) destroyPopupWebView()
-            AccountSessionCoordinator.emitExternalAuthUnavailable(
+            reportExternalAuthUnavailable(
                 spec.switchSeq,
                 spec.viewInstanceId,
                 "Google OAuth 按政策需使用系统浏览器，请使用邮箱/手机号登录，或在账号设置中通过「导入 Cookie」载入登录态",
@@ -1946,7 +2152,7 @@ class AccountWebActivity : AppCompatActivity() {
         isPopup: Boolean,
     ) {
         if (url.isNullOrBlank()) return
-        if (currentSpec !== spec || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
+        if (currentSpec !== spec || !sessionIsCurrent(spec)) {
             return
         }
         val gen = activeSessionGeneration.get()

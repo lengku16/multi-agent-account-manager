@@ -7,8 +7,13 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.Message
+import android.os.Messenger
 import android.os.PersistableBundle
 import android.provider.Settings
+import org.json.JSONArray
+import org.json.JSONObject
 import androidx.core.content.FileProvider
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewFeature
@@ -123,6 +128,16 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     @Volatile
     private var lastDownloadedPath: String? = null
 
+    /** 厂商 WebView 兼容模式：当前活跃会话进程的 Messenger（下行命令通道）。 */
+    @Volatile
+    private var compatSessionMessenger: Messenger? = null
+
+    /** 厂商 WebView 兼容模式：暂待随会话启动写入的导入 Cookie（uuid → url + Cookie 头列表）。 */
+    private val compatCookiesLock = Any()
+    private val compatPendingCookies = HashMap<String, Pair<String, List<String>>>()
+
+    private val fallbackActivityClassName = "com.ldjx.accountmanager.AccountWebActivityFallback"
+
     @Command
     fun subscribeEvents(invoke: Invoke) {
         val args = invoke.parseArgs(SubscribeEventsArgs::class.java)
@@ -144,6 +159,11 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 val ret = JSObject().apply {
                     put("multiProfileSupported", supported)
                     put("profileNames", profiles)
+                    // 厂商 WebView 兼容：不支持 MULTI_PROFILE 时可降级为进程数据目录隔离（API 28+）。
+                    put(
+                        "fallbackSupported",
+                        !supported && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P,
+                    )
                 }
                 invoke.resolve(ret)
             } catch (t: Throwable) {
@@ -156,8 +176,9 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     fun openAccountSession(invoke: Invoke) {
         val args = invoke.parseArgs(OpenSessionArgs::class.java)
         activity.runOnUiThread {
-            if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-                invoke.reject("系统 WebView 不支持 MULTI_PROFILE")
+            val multiProfileSupported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+            if (!multiProfileSupported) {
+                openCompatSession(args, invoke)
                 return@runOnUiThread
             }
             if (args.isColdStart) {
@@ -200,11 +221,89 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /**
+     * 厂商 WebView 兼容模式（系统 WebView 不支持 MULTI_PROFILE）：
+     * 以独立进程（:session）+ setDataDirectorySuffix 承载账号会话，
+     * 数据目录按账号隔离，进程随会话关闭终止。
+     */
+    private fun openCompatSession(args: OpenSessionArgs, invoke: Invoke) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            invoke.reject("系统版本过低（需 Android 9+），无法启用 WebView 兼容模式")
+            return
+        }
+        val spec = AndroidAccountSessionSpec(
+            providerId = args.providerId,
+            providerName = args.providerName,
+            uuid = args.uuid,
+            alias = args.alias,
+            autoAlias = args.autoAlias,
+            entryUrl = args.entryUrl,
+            allowedHosts = args.allowedHosts.toList(),
+            timezone = args.timezone,
+            timezoneInitScript = args.timezoneInitScript,
+            switchSeq = args.switchSeq,
+            viewInstanceId = args.viewInstanceId,
+            isColdStart = args.isColdStart,
+        )
+        AccountSessionCoordinator.beginSession(spec)
+
+        val hostMessenger = Messenger(
+            SessionHostHandler { messenger -> compatSessionMessenger = messenger },
+        )
+        val intent = Intent().apply {
+            setClassName(activity, fallbackActivityClassName)
+            putExtra(AccountSessionCompat.EXTRA_FALLBACK_MODE, true)
+            AccountSessionCompat.putSpec(this, spec)
+            putExtra(AccountSessionCompat.EXTRA_HOST_MESSENGER, hostMessenger)
+        }
+        val pending = synchronized(compatCookiesLock) { compatPendingCookies.remove(args.uuid) }
+        if (pending != null) {
+            val payload = JSONObject().apply {
+                put("url", pending.first)
+                put(
+                    "headers",
+                    JSONArray().apply { pending.second.forEach { put(it) } },
+                )
+            }
+            intent.putExtra(AccountSessionCompat.EXTRA_PENDING_COOKIES, payload.toString())
+        }
+        activity.startActivity(intent)
+        invoke.resolve(JSObject())
+    }
+
+    /** 向兼容模式会话进程发送下行命令；会话未活跃时返回 false。 */
+    private fun sendCompatCommand(
+        what: Int,
+        fill: (Bundle) -> Unit,
+    ): Boolean {
+        val messenger = compatSessionMessenger ?: return false
+        val msg = Message.obtain(null, what)
+        fill(msg.data)
+        return try {
+            messenger.send(msg)
+            true
+        } catch (error: Exception) {
+            compatSessionMessenger = null
+            false
+        }
+    }
+
     @Command
     fun updateAccountTitle(invoke: Invoke) {
         val args = invoke.parseArgs(UpdateTitleArgs::class.java)
         activity.runOnUiThread {
             AccountSessionCoordinator.markCommittedAndReveal(args.switchSeq, args.title)
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                // UpdateTitleArgs 不含 viewInstanceId，从主进程当前活跃会话补齐。
+                val active = AccountSessionCoordinator.currentActiveSpec()
+                if (active != null && active.switchSeq == args.switchSeq) {
+                    sendCompatCommand(AccountSessionCompat.MSG_CMD_REVEAL) {
+                        it.putLong("switchSeq", args.switchSeq)
+                        it.putLong("viewInstanceId", active.viewInstanceId)
+                        it.putString("title", args.title)
+                    }
+                }
+            }
             invoke.resolve(JSObject())
         }
     }
@@ -213,6 +312,14 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     fun closeActiveSession(invoke: Invoke) {
         val args = invoke.parseArgs(CloseSessionArgs::class.java)
         activity.runOnUiThread {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                AccountSessionCoordinator.invalidateAndClose(args.switchSeq)
+                sendCompatCommand(AccountSessionCompat.MSG_CMD_CLOSE) {
+                    it.putLong("switchSeq", args.switchSeq)
+                }
+                invoke.resolve(JSObject())
+                return@runOnUiThread
+            }
             val previous = AccountSessionCoordinator.currentActiveSpec()
             val act = AccountSessionCoordinator.invalidateAndClose(args.switchSeq)
             act?.closeAndFinishFromManager(keepPage = previous != null && args.switchSeq > previous.switchSeq)
@@ -226,6 +333,23 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         activity.runOnUiThread {
             try {
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                    if (AccountSessionCoordinator.isUuidActive(args.uuid)) {
+                        invoke.reject("目标会话尚未关闭，请先退出该账号页面")
+                        return@runOnUiThread
+                    }
+                    RecentAccountPages.discardProfile(args.uuid)
+                    // 兼容模式无 ProfileStore，改为清理该账号的进程数据目录。
+                    val suffix = AccountSessionCompat.dataDirSuffix(args.uuid)
+                    val dataDir = activity.getDataDir()
+                    val removed = dataDir.listFiles()?.count { dir ->
+                        dir.isDirectory &&
+                            dir.name.startsWith("app_webview") &&
+                            dir.name.endsWith(suffix) &&
+                            runCatching { dir.deleteRecursively() }.getOrDefault(false)
+                    } ?: 0
+                    if (removed == 0) {
+                        // 目录尚未生成（从未打开过会话）视为删除成功。
+                    }
                     invoke.resolve(JSObject())
                     return@runOnUiThread
                 }
@@ -255,7 +379,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         activity.runOnUiThread {
             try {
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-                    invoke.reject("系统 WebView 不支持 MULTI_PROFILE")
+                    invoke.reject("当前为华为兼容模式，暂不支持复制 Cookie，请先在浏览器登录后再试")
                     return@runOnUiThread
                 }
                 val cookies = ProfileStore.getInstance().getProfile(args.uuid)
@@ -289,7 +413,17 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         activity.runOnUiThread {
             try {
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-                    invoke.reject("系统 WebView 不支持 MULTI_PROFILE")
+                    // 兼容模式：Cookie 无法在主进程写入（存储按进程隔离），
+                    // 暂存后随会话启动由会话进程在创建 WebView 前写入。
+                    if (args.cookies.isEmpty()) {
+                        invoke.reject("导入 Cookie 失败，请检查格式后重试")
+                        return@runOnUiThread
+                    }
+                    synchronized(compatCookiesLock) {
+                        compatPendingCookies[args.uuid] =
+                            args.url to args.cookies.filter { it.isNotBlank() }
+                    }
+                    invoke.resolve(JSObject())
                     return@runOnUiThread
                 }
                 val cookieManager = ProfileStore.getInstance().getProfile(args.uuid)?.cookieManager
@@ -332,7 +466,12 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         activity.runOnUiThread {
             try {
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-                    invoke.reject("系统 WebView 不支持 MULTI_PROFILE")
+                    // 兼容模式：Cookie 存于会话进程隔离目录，主进程无法读取。
+                    // 返回空集合让备份/同步流程继续（账号配置仍然有效）。
+                    val ret = JSObject().apply {
+                        put("cookies", JSArray())
+                    }
+                    invoke.resolve(ret)
                     return@runOnUiThread
                 }
                 val cookieManager = ProfileStore.getInstance().getProfile(args.uuid)?.cookieManager

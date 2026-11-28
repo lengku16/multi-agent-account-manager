@@ -8790,17 +8790,22 @@ impl SessionManager {
       }
     };
 
-    if !caps.multi_profile_supported {
+    if !caps.multi_profile_supported && !caps.fallback_supported {
       let mut locked = self.inner.lock().await;
       #[cfg(target_os = "ios")]
       let msg = "当前系统 WKWebView 不支持独立会话隔离（需 iOS 17+）";
-      #[cfg(not(target_os = "ios"))]
+      #[cfg(all(not(target_os = "ios"), not(target_os = "android")))]
       let msg = "当前设备系统 WebView 不支持 MULTI_PROFILE 多资料隔离，请先更新 Android System WebView 后重试";
+      #[cfg(target_os = "android")]
+      let msg = "当前设备系统 WebView 过旧且不支持兼容模式（需 Android 9+），请更新系统组件后重试";
       locked.notice = Some(msg.to_string());
       return Ok(Self::snapshot_from_locked(&locked));
     }
 
-    if is_cold_start && !caps.profile_names.iter().any(|n| n == &account.uuid) {
+    if is_cold_start
+      && caps.multi_profile_supported
+      && !caps.profile_names.iter().any(|n| n == &account.uuid)
+    {
       let mut locked = self.inner.lock().await;
       locked.notice = Some("上次已提交账号的系统 Profile 已丢失，已停留在管理页".to_string());
       return Ok(Self::snapshot_from_locked(&locked));

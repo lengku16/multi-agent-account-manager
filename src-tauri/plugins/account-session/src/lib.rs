@@ -38,6 +38,9 @@ pub struct OpenMobileAccountPayload {
 pub struct MobileCapabilitiesResponse {
   pub multi_profile_supported: bool,
   pub profile_names: Vec<String>,
+  /// 厂商 WebView 兼容：MULTI_PROFILE 不可用时可通过进程数据目录隔离承载会话。
+  #[serde(default)]
+  pub fallback_supported: bool,
 }
 
 #[cfg(mobile)]
