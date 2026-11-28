@@ -108,6 +108,9 @@ open class AccountWebActivity : AppCompatActivity() {
     private var compatReporter: SessionEventReporter? = null
     private var compatPendingCookiesPayload: String? = null
     private lateinit var compatCommandRouter: SessionCommandRouter
+
+    /** onCreate 提前退出时 UI 骨架未搭建，onDestroy 需跳过 lateinit 字段访问。 */
+    private var nativeHierarchyBuilt: Boolean = false
     private var downloadBannerHideRunnable: Runnable? = null
     private var lastDownloadedUri: Uri? = null
     private var lastDownloadedMime: String = "*/*"
@@ -1073,7 +1076,9 @@ open class AccountWebActivity : AppCompatActivity() {
     override fun onDestroy() {
         val spec = currentSpec
         cancelDownloadBannerTimer()
-        releaseSessionViews()
+        if (nativeHierarchyBuilt) {
+            releaseSessionViews()
+        }
         downloadExecutor.shutdownNow()
         if (compatMode) {
             if (!closingFromManager && isFinishing && spec != null) {
@@ -1365,6 +1370,7 @@ open class AccountWebActivity : AppCompatActivity() {
         }
         setContentView(root)
         ViewCompat.requestApplyInsets(root)
+        nativeHierarchyBuilt = true
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
