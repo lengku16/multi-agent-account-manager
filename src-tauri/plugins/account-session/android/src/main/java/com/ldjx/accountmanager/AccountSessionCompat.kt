@@ -21,6 +21,15 @@ import androidx.webkit.WebViewFeature
  *   EXTERNAL_AUTH_UNAVAILABLE / IDENTITY_DETECTED / SESSION_LOGGED_OUT / ACTIVITY_CLOSED
  * - 主进程 → 会话进程：MSG_CMD_REVEAL / MSG_CMD_CLOSE
  */
+/**
+ * 兼容层诊断输出：华为固件的日志隐私管控会过滤第三方应用的 Log API 输出，
+ * 但 stderr（logcat tag=RustStdoutStderr）通道不受影响，故双通道输出。
+ */
+internal fun maamDiag(msg: String) {
+    println("[MaamCompat] $msg")
+    android.util.Log.i("MaamCompat", msg)
+}
+
 object AccountSessionCompat {
     /** 会话进程是否可用降级模式（进程数据目录隔离，API 28+ 支持 suffix）。 */
     val processIsolationAvailable: Boolean
@@ -106,15 +115,15 @@ internal class SessionEventReporter(private val host: Messenger?) {
     private fun send(what: Int, data: (Bundle) -> Unit) {
         val messenger = host
         if (messenger == null) {
-            android.util.Log.w("MaamCompat", "reporter send($what) skipped: host messenger is null")
+            maamDiag("reporter send($what) skipped: host messenger is null")
             return
         }
         val msg = Message.obtain(null, what)
         data(msg.data)
         runCatching { messenger.send(msg) }
-            .onSuccess { android.util.Log.i("MaamCompat", "reporter sent event what=$what") }
+            .onSuccess { maamDiag("reporter sent event what=$what") }
             .onFailure {
-                android.util.Log.w("MaamCompat", "reporter send($what) failed: ${it.message}")
+                maamDiag("reporter send($what) failed: ${it.message}")
                 msg.recycle()
             }
     }
@@ -200,7 +209,7 @@ internal class SessionHostHandler(
 ) : Handler(Looper.getMainLooper()) {
     override fun handleMessage(msg: Message) {
         val data = msg.data ?: return
-        android.util.Log.i("MaamCompat", "${this::class.simpleName} received what=${msg.what}")
+        maamDiag("${this::class.simpleName} received what=${msg.what}")
         when (msg.what) {
             AccountSessionCompat.MSG_SESSION_ATTACHED -> {
                 onActivityMessenger(msg.replyTo)
@@ -271,7 +280,7 @@ internal class SessionCommandRouter(
 ) : Handler(Looper.getMainLooper()) {
     override fun handleMessage(msg: Message) {
         val data = msg.data ?: return
-        android.util.Log.i("MaamCompat", "${this::class.simpleName} received what=${msg.what}")
+        maamDiag("${this::class.simpleName} received what=${msg.what}")
         when (msg.what) {
             AccountSessionCompat.MSG_CMD_REVEAL -> onReveal(
                 data.getLong("switchSeq"),

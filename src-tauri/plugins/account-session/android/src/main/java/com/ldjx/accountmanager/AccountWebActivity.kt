@@ -964,9 +964,7 @@ open class AccountWebActivity : AppCompatActivity() {
             compatSpec = parsedSpec
             @Suppress("DEPRECATION")
             val hostMessenger = intent?.getParcelableExtra(AccountSessionCompat.EXTRA_HOST_MESSENGER) as? Messenger
-            android.util.Log.i(
-                "MaamCompat",
-                "onCreate compat init: uuid=${parsedSpec.uuid} process=${runCatching { Application.getProcessName() }.getOrNull()} hostMessenger=${hostMessenger != null} dataDirReady=${compatDataDirInitialized}",
+            maamDiag("onCreate compat init: uuid=${parsedSpec.uuid} process=${runCatching { Application.getProcessName() }.getOrNull()} hostMessenger=${hostMessenger != null} dataDirReady=${compatDataDirInitialized}",
             )
             compatReporter = SessionEventReporter(hostMessenger)
             compatCommandRouter = SessionCommandRouter(
@@ -1505,9 +1503,7 @@ open class AccountWebActivity : AppCompatActivity() {
                 val uri = Uri.parse(url)
                 val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
                 if (compatMode) {
-                    android.util.Log.i(
-                        "MaamCompat",
-                        "onPageCommitVisible url=$url allowed=$allowed mainLoadFailed=$mainLoadFailed",
+                    maamDiag("onPageCommitVisible url=$url allowed=$allowed mainLoadFailed=$mainLoadFailed",
                     )
                 }
                 if ((boundName != spec.uuid && !compatMode) || !allowed) {
@@ -2177,9 +2173,7 @@ open class AccountWebActivity : AppCompatActivity() {
         }
         val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
         if (compatMode) {
-            android.util.Log.i(
-                "MaamCompat",
-                "decideMainFrameOverride uri=$raw isRedirect=$isRedirect isPopup=$isPopup allowed=$allowed allowedHosts=${spec.allowedHosts}",
+            maamDiag("decideMainFrameOverride uri=$raw isRedirect=$isRedirect isPopup=$isPopup allowed=$allowed allowedHosts=${spec.allowedHosts}",
             )
         }
         if (!allowed && isPopup) {

@@ -268,9 +268,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             intent.putExtra(AccountSessionCompat.EXTRA_PENDING_COOKIES, payload.toString())
         }
         activity.startActivity(intent)
-        android.util.Log.i(
-            "MaamCompat",
-            "openCompatSession started uuid=${args.uuid} pendingCookies=${pending != null}",
+        maamDiag("openCompatSession started uuid=${args.uuid} pendingCookies=${pending != null}",
         )
         invoke.resolve(JSObject())
     }
@@ -300,9 +298,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
                 // UpdateTitleArgs 不含 viewInstanceId，从主进程当前活跃会话补齐。
                 val active = AccountSessionCoordinator.currentActiveSpec()
-                android.util.Log.i(
-                    "MaamCompat",
-                    "updateAccountTitle compat: seq=${args.switchSeq} activeSeq=${active?.switchSeq} title=${args.title}",
+                maamDiag("updateAccountTitle compat: seq=${args.switchSeq} activeSeq=${active?.switchSeq} title=${args.title}",
                 )
                 if (active != null && active.switchSeq == args.switchSeq) {
                     val sent = sendCompatCommand(AccountSessionCompat.MSG_CMD_REVEAL) {
@@ -310,7 +306,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         it.putLong("viewInstanceId", active.viewInstanceId)
                         it.putString("title", args.title)
                     }
-                    android.util.Log.i("MaamCompat", "updateAccountTitle reveal sent=$sent")
+                    maamDiag("updateAccountTitle reveal sent=$sent")
                 }
             }
             invoke.resolve(JSObject())
