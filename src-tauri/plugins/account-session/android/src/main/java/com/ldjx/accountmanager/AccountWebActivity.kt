@@ -2104,8 +2104,8 @@ open class AccountWebActivity : AppCompatActivity() {
                     // 厂商内核（华为 WebView 99）对超宽内容的视口适配与 Edge/Chrome 不同：
                     // 页面内容渲染宽度超出 device-width 时右侧被裁剪且无法横滑。
                     // 开启宽视口 + 全览缩放，让超宽内容自动缩放至完整可见。
-                    settings.useWideViewPort = true
-                    settings.loadWithOverviewMode = true
+                    useWideViewPort = true
+                    loadWithOverviewMode = true
                 }
                 val cleanUa = if (compatMode) {
                     // 厂商内核（华为等）的 UA 可能让目标站点判定为桌面设备，
