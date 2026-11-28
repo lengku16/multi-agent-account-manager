@@ -104,11 +104,19 @@ object AccountSessionCompat {
 /** 会话 Activity 内向主进程上报事件的轻量封装；Messenger 未就绪时静默丢弃。 */
 internal class SessionEventReporter(private val host: Messenger?) {
     private fun send(what: Int, data: (Bundle) -> Unit) {
-        val messenger = host ?: return
+        val messenger = host
+        if (messenger == null) {
+            android.util.Log.w("MaamCompat", "reporter send($what) skipped: host messenger is null")
+            return
+        }
         val msg = Message.obtain(null, what)
         data(msg.data)
         runCatching { messenger.send(msg) }
-            .onFailure { msg.recycle() }
+            .onSuccess { android.util.Log.d("MaamCompat", "reporter sent event what=$what") }
+            .onFailure {
+                android.util.Log.w("MaamCompat", "reporter send($what) failed: ${it.message}")
+                msg.recycle()
+            }
     }
 
     fun sessionAttached(activityMessenger: Messenger, switchSeq: Long, viewInstanceId: Long) {
@@ -192,6 +200,7 @@ internal class SessionHostHandler(
 ) : Handler(Looper.getMainLooper()) {
     override fun handleMessage(msg: Message) {
         val data = msg.data ?: return
+        android.util.Log.d("MaamCompat", "${this::class.simpleName} received what=${msg.what}")
         when (msg.what) {
             AccountSessionCompat.MSG_SESSION_ATTACHED -> {
                 onActivityMessenger(msg.replyTo)
@@ -262,6 +271,7 @@ internal class SessionCommandRouter(
 ) : Handler(Looper.getMainLooper()) {
     override fun handleMessage(msg: Message) {
         val data = msg.data ?: return
+        android.util.Log.d("MaamCompat", "${this::class.simpleName} received what=${msg.what}")
         when (msg.what) {
             AccountSessionCompat.MSG_CMD_REVEAL -> onReveal(
                 data.getLong("switchSeq"),

@@ -961,6 +961,10 @@ open class AccountWebActivity : AppCompatActivity() {
             compatSpec = parsedSpec
             @Suppress("DEPRECATION")
             val hostMessenger = intent?.getParcelableExtra(AccountSessionCompat.EXTRA_HOST_MESSENGER) as? Messenger
+            android.util.Log.d(
+                "MaamCompat",
+                "onCreate compat init: uuid=${parsedSpec.uuid} process=${runCatching { Application.getProcessName() }.getOrNull()} hostMessenger=${hostMessenger != null} dataDirReady=${compatDataDirInitialized}",
+            )
             compatReporter = SessionEventReporter(hostMessenger)
             compatCommandRouter = SessionCommandRouter(
                 onReveal = { switchSeq, viewInstanceId, title ->
@@ -1493,9 +1497,14 @@ open class AccountWebActivity : AppCompatActivity() {
                     ""
                 }
                 val uri = Uri.parse(url)
-                if ((boundName != spec.uuid && !compatMode) ||
-                    !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
-                ) {
+                val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+                if (compatMode) {
+                    android.util.Log.d(
+                        "MaamCompat",
+                        "onPageCommitVisible url=$url allowed=$allowed mainLoadFailed=$mainLoadFailed",
+                    )
+                }
+                if ((boundName != spec.uuid && !compatMode) || !allowed) {
                     reportSessionFailed(
                         spec.switchSeq,
                         spec.viewInstanceId,
