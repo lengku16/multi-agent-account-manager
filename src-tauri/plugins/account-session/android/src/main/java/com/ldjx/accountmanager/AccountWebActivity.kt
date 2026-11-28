@@ -975,9 +975,10 @@ open class AccountWebActivity : AppCompatActivity() {
                 onClose = { closeAndFinishFromManager() },
             )
             // 立刻向主进程注册本会话进程的回程 Messenger（reveal/close 下行命令依赖它）。
-            compatActivityMessenger = Messenger(compatCommandRouter)
-            compatReporter.sessionAttached(
-                compatActivityMessenger,
+            val activityMsgr = Messenger(compatCommandRouter)
+            compatActivityMessenger = activityMsgr
+            compatReporter?.sessionAttached(
+                activityMsgr,
                 parsedSpec.switchSeq,
                 parsedSpec.viewInstanceId,
             )
