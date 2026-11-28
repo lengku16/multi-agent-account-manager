@@ -2100,6 +2100,13 @@ open class AccountWebActivity : AppCompatActivity() {
                 allowContentAccess = false
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                if (compatMode) {
+                    // 厂商内核（华为 WebView 99）对超宽内容的视口适配与 Edge/Chrome 不同：
+                    // 页面内容渲染宽度超出 device-width 时右侧被裁剪且无法横滑。
+                    // 开启宽视口 + 全览缩放，让超宽内容自动缩放至完整可见。
+                    settings.useWideViewPort = true
+                    settings.loadWithOverviewMode = true
+                }
                 val cleanUa = if (compatMode) {
                     // 厂商内核（华为等）的 UA 可能让目标站点判定为桌面设备，
                     // 导致按桌面版渲染（窄屏下内容横向溢出）。统一重写为标准
