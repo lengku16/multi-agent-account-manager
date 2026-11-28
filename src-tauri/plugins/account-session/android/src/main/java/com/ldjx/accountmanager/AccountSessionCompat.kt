@@ -112,7 +112,7 @@ internal class SessionEventReporter(private val host: Messenger?) {
         val msg = Message.obtain(null, what)
         data(msg.data)
         runCatching { messenger.send(msg) }
-            .onSuccess { android.util.Log.d("MaamCompat", "reporter sent event what=$what") }
+            .onSuccess { android.util.Log.i("MaamCompat", "reporter sent event what=$what") }
             .onFailure {
                 android.util.Log.w("MaamCompat", "reporter send($what) failed: ${it.message}")
                 msg.recycle()
@@ -200,7 +200,7 @@ internal class SessionHostHandler(
 ) : Handler(Looper.getMainLooper()) {
     override fun handleMessage(msg: Message) {
         val data = msg.data ?: return
-        android.util.Log.d("MaamCompat", "${this::class.simpleName} received what=${msg.what}")
+        android.util.Log.i("MaamCompat", "${this::class.simpleName} received what=${msg.what}")
         when (msg.what) {
             AccountSessionCompat.MSG_SESSION_ATTACHED -> {
                 onActivityMessenger(msg.replyTo)
@@ -271,7 +271,7 @@ internal class SessionCommandRouter(
 ) : Handler(Looper.getMainLooper()) {
     override fun handleMessage(msg: Message) {
         val data = msg.data ?: return
-        android.util.Log.d("MaamCompat", "${this::class.simpleName} received what=${msg.what}")
+        android.util.Log.i("MaamCompat", "${this::class.simpleName} received what=${msg.what}")
         when (msg.what) {
             AccountSessionCompat.MSG_CMD_REVEAL -> onReveal(
                 data.getLong("switchSeq"),

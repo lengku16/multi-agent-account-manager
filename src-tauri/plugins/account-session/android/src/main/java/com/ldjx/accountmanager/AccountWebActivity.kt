@@ -964,7 +964,7 @@ open class AccountWebActivity : AppCompatActivity() {
             compatSpec = parsedSpec
             @Suppress("DEPRECATION")
             val hostMessenger = intent?.getParcelableExtra(AccountSessionCompat.EXTRA_HOST_MESSENGER) as? Messenger
-            android.util.Log.d(
+            android.util.Log.i(
                 "MaamCompat",
                 "onCreate compat init: uuid=${parsedSpec.uuid} process=${runCatching { Application.getProcessName() }.getOrNull()} hostMessenger=${hostMessenger != null} dataDirReady=${compatDataDirInitialized}",
             )
@@ -1505,7 +1505,7 @@ open class AccountWebActivity : AppCompatActivity() {
                 val uri = Uri.parse(url)
                 val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
                 if (compatMode) {
-                    android.util.Log.d(
+                    android.util.Log.i(
                         "MaamCompat",
                         "onPageCommitVisible url=$url allowed=$allowed mainLoadFailed=$mainLoadFailed",
                     )
@@ -2176,6 +2176,12 @@ open class AccountWebActivity : AppCompatActivity() {
             return true
         }
         val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+        if (compatMode) {
+            android.util.Log.i(
+                "MaamCompat",
+                "decideMainFrameOverride uri=$raw isRedirect=$isRedirect isPopup=$isPopup allowed=$allowed allowedHosts=${spec.allowedHosts}",
+            )
+        }
         if (!allowed && isPopup) {
             destroyPopupWebView()
         }
